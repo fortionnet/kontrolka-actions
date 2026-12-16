@@ -40,9 +40,9 @@ Tests run each action against a local mock of Kontrolka's API; CI runs them and
 
 ## Releasing (maintainers)
 
-1. In a pull request, set `VERSION` in each changed action's `index.js` (it goes
-   into the `User-Agent` header, `kontrolka-actions/<action>@<version>`) to the new
-   version and merge it once CI passes.
+1. In a pull request, set `VERSION` in **every** action's `index.js` to the new
+   version (all actions share one version; it goes into the `User-Agent` header,
+   `kontrolka-actions/<action>@<version>`) and merge it once CI passes.
 2. Tag the merge commit on `main` and move the major tag:
    ```sh
    git fetch origin && git checkout origin/main

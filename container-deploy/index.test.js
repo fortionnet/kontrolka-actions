@@ -60,8 +60,11 @@ async function mockServer(routes) {
   };
 }
 
-/** Runs the action with a fake clock: sleeping advances time instantly. */
-async function runAction(server, inputs = {}, opts = {}) {
+/**
+ * Runs the action with a fake clock: sleeping advances time instantly (plus
+ * `lateMs`, to simulate a timer that fires late).
+ */
+async function runAction(server, inputs = {}, { lateMs = 0, ...opts } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kontrolka-deploy-test-'));
   const outputFile = path.join(dir, 'output');
   const summaryFile = path.join(dir, 'summary');
@@ -85,7 +88,7 @@ async function runAction(server, inputs = {}, opts = {}) {
   const code = await run({
     env,
     now: () => clock,
-    sleep: async (ms) => { sleeps.push(ms); clock += ms; },
+    sleep: async (ms) => { sleeps.push(ms); clock += ms + lateMs; },
     log: (line) => lines.push(line),
     ...opts,
   });
@@ -317,6 +320,8 @@ for (const [name, inputs, pattern] of [
   ['invalid wait', { wait: 'yes' }, /Input "wait" must be "true" or "false"/],
   ['invalid timeout', { timeout: '0' }, /Input "timeout" must be a positive whole number/],
   ['invalid url', { url: 'kontrolka.app' }, /Input "url" must be an http\(s\) URL/],
+  ['plain http to a remote host', { url: 'http://kontrolka.example.invalid' }, /Input "url" must use https \(http is allowed only for localhost\)/],
+  ['url with credentials', { url: 'https://user:pw@kontrolka.example.invalid' }, /Input "url" must be a plain base URL/],
 ]) {
   test(`input validation: ${name}`, async (t) => {
     const s = await mockServer({});
@@ -370,4 +375,81 @@ test('entry point: exit code, outputs file and masked token', async (t) => {
   const bad = await runEntryPoint({ ...env, INPUT_CONTAINER: '' });
   assert.equal(bad.code, 1);
   assert.match(bad.stdout, /::error title=Kontrolka deploy::Input "container"/);
+});
+
+test('http to localhost is allowed', async (t) => {
+  const s = await mockServer({ POST: [{ status: 202, json: body('in_progress') }] });
+  t.after(s.close);
+  const r = await runAction(s, { url: s.url.replace('127.0.0.1', 'localhost'), wait: 'false' });
+  assert.equal(r.code, 0, r.log);
+  assert.equal(s.count('POST'), 1);
+});
+
+test('POST 421: sent exactly once, clear error', async (t) => {
+  // fetch would replay the request on 421 by itself; the action must not.
+  for (const tag of ['', 'sha-1a2b3c']) {
+    const s = await mockServer({ POST: [{ status: 421, json: { error: 'Misdirected Request' } }] });
+    const r = await runAction(s, { tag });
+    await s.close();
+    assert.equal(r.code, 1);
+    assert.equal(s.count('POST'), 1, `tag "${tag}": POST sent more than once`);
+    assert.equal(s.count('GET'), 0);
+    assert.match(errorLine(r.log), /Deploy request failed: HTTP 421 – misdirected: .*did not process the request; it is not retried.*\(Misdirected Request\)/);
+  }
+});
+
+test('POST redirect: not followed, token not sent elsewhere', async (t) => {
+  const s = await mockServer({ POST: [{ status: 307, text: '', headers: { Location: 'http://127.0.0.1:1/elsewhere' } }] });
+  t.after(s.close);
+  const r = await runAction(s);
+  assert.equal(r.code, 1);
+  assert.equal(s.requests.length, 1);
+  assert.match(errorLine(r.log), /HTTP 307 – redirects are not followed/);
+});
+
+test('error body echoing the token: token replaced before cutting', async (t) => {
+  // A proxy page that echoes the request headers; the 200-character cut would
+  // fall in the middle of the token if it were cut first.
+  const echo = `${'x'.repeat(150)} Authorization: Bearer ${TOKEN} User-Agent: test`;
+  const s = await mockServer({ POST: [{ status: 400, text: echo }] });
+  t.after(s.close);
+  const r = await runAction(s);
+  assert.equal(r.code, 1);
+  const fragments = Array.from({ length: TOKEN.length - 7 }, (_, i) => TOKEN.slice(i, i + 8));
+  for (const text of [errorLine(r.log), r.summary]) {
+    assert.match(text, /Bearer \*\*\*/);
+    assert.ok(!fragments.some((f) => text.includes(f)), `part of the token leaked: ${text}`);
+  }
+});
+
+test('503 state_unavailable: no new POST when the retry timer fires after the deadline', async (t) => {
+  const s = await mockServer({
+    POST: [{ status: 503, json: { error: 'Container state unavailable', code: 'state_unavailable' } }, { status: 202, json: body('in_progress') }],
+  });
+  t.after(s.close);
+  const r = await runAction(s, { timeout: '65' }, { lateMs: 40_000 });
+  assert.equal(r.code, 1);
+  assert.equal(s.count('POST'), 1);
+  assert.match(errorLine(r.log), /HTTP 503.*nothing was deployed/);
+});
+
+test('failed POST: summary shows the requested tag', async (t) => {
+  const s = await mockServer({ POST: [{ status: 401, json: { error: 'Unauthorized' } }] });
+  t.after(s.close);
+  const r = await runAction(s, { tag: 'sha-1a2b3c' });
+  assert.equal(r.code, 1);
+  assert.match(r.summary, /\| Tag \| `sha-1a2b3c` \|/);
+});
+
+test('line breaks in the tag and in server values cannot inject workflow commands', async (t) => {
+  const s = await mockServer({
+    POST: [{ status: 202, json: body('in_progress', { requestedAt: `${REQUESTED_AT}\n::warning::injected` }) }],
+    GET: [{ status: 200, json: body('in_progress', { requestedAt: `${REQUESTED_AT}\n::warning::injected`, state: 'x\n::warning::injected' }) },
+      { status: 200, json: body('succeeded', { requestedAt: `${REQUESTED_AT}\n::warning::injected`, digest: 'sha256:abc\n::warning::injected' }) }],
+  });
+  t.after(s.close);
+  const r = await runAction(s, { tag: 'sha-1\n::warning::injected' });
+  assert.equal(r.code, 0, r.log);
+  assert.equal(JSON.parse(s.requests[0].body).tag, 'sha-1 ::warning::injected');
+  assert.ok(!r.log.split('\n').some((l) => l.startsWith('::warning')), r.log);
 });

@@ -28,7 +28,7 @@ no `curl`, `jq` or bash.
 | `tag` | no | *(empty)* | Image tag to deploy. Empty = restart with the current tag. |
 | `wait` | no | `true` | `true`: wait until the deploy succeeds or fails. `false`: finish once Kontrolka has accepted it. |
 | `timeout` | no | `600` | Seconds to wait, counted from before the deploy request. |
-| `url` | no | `https://kontrolka.app` | Kontrolka's address. Change it only for another instance (e.g. staging). |
+| `url` | no | `https://kontrolka.app` | Kontrolka's address. Change it only for another instance (e.g. staging). Must be `https://`; plain `http://` is accepted only for `localhost`. |
 
 ## Outputs
 
@@ -51,6 +51,8 @@ summary page.
    - Anything else is final and **never sent twice**: `502` (`deploy_outcome_unknown`),
      a bare `503` from a proxy, a network error or a timeout may mean the deploy
      happened. The step fails and asks you to check the container in Kontrolka.
+     The request is also not repeated behind the scenes (no HTTP client retries,
+     e.g. on `421`).
    - `401` invalid, revoked or regenerated token, or another container's token;
      `403` deploying not allowed now (domain or customer not active, containers not
      enabled); `429` rate limit (30 deploys per hour per token).
@@ -63,7 +65,9 @@ summary page.
    reporting someone else's deploy as its own. Use a `concurrency` group to avoid it.
 4. Past `timeout` the step fails; the deploy may still finish in Kontrolka.
 
-The token is masked in the log and is sent only to `url` (redirects are refused).
+The token is masked in the log and is sent only to `url` (redirects are not
+followed; a `3xx` answer fails the step). If an error page echoes the token back,
+it is replaced by `***` before the page is quoted in the error and the summary.
 A single request can take up to 60 s, so the step may run a little longer than
 `timeout`; set `timeout-minutes` on the step as a hard bound.
 

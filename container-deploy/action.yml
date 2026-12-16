@@ -28,7 +28,7 @@ inputs:
     required: false
     default: '600'
   url:
-    description: Kontrolka base URL. Change it only to deploy to another Kontrolka instance (e.g. staging).
+    description: Kontrolka base URL (https; http only for localhost). Change it only to deploy to another Kontrolka instance (e.g. staging).
     required: false
     default: https://kontrolka.app
 outputs:
