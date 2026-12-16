@@ -56,6 +56,30 @@ const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
 const PROXY_VARS = ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'NO_PROXY', 'no_proxy'];
 const proxyEnvFrom = (env = {}) =>
   Object.fromEntries(PROXY_VARS.filter((k) => typeof env[k] === 'string' && env[k] !== '').map((k) => [k, env[k]]));
+const PROXY_SETTING_ERROR = 'invalid proxy setting in HTTPS_PROXY / HTTP_PROXY / NO_PROXY (the value is not shown)';
+
+/**
+ * The proxy environment for one target, as the agent should see it. Picks the
+ * value Node would use (https_proxy, then HTTPS_PROXY; http_* for http
+ * targets) and checks it first, because Node silently goes direct for a value
+ * it cannot use: without a scheme it is taken as http:// (as curl does), any
+ * scheme other than http(s):// throws. The error never quotes the value.
+ */
+function proxyEnvForTarget(protocol, env = {}) {
+  const picked = proxyEnvFrom(env);
+  const [lower, upper] = protocol === 'https:' ? ['https_proxy', 'HTTPS_PROXY'] : ['http_proxy', 'HTTP_PROXY'];
+  const out = {};
+  for (const k of ['NO_PROXY', 'no_proxy']) if (picked[k]) out[k] = picked[k];
+  let value = (picked[lower] ?? picked[upper] ?? '').trim();
+  if (!value) return out;
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) value = `http://${value}`;
+  if (!/^https?:\/\//i.test(value)) {
+    throw new Error(`unsupported proxy scheme in ${upper} / ${lower}: only http:// and https:// proxies are supported (the value is not shown)`);
+  }
+  out[upper] = value;
+  return out;
+}
+
 // Hide "user:password@" of any URL quoted in an error (e.g. a proxy URL).
 const stripUserinfo = (s) => String(s).replace(/(\/\/)[^\s/@]*@/g, '$1***@');
 
@@ -77,10 +101,15 @@ function httpRequest(method, url, { headers = {}, body, timeoutMs, proxyEnv = pr
     let timer;
     let agent;
     const sockets = new Set();
+    // However the request ends (answer, error, timeout), close every socket
+    // the agent opened: a proxy that refuses the CONNECT (407, 403, …) may keep
+    // its connection open, and an open socket keeps the step running.
     const done = (fn, value) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      for (const socket of sockets) socket.destroy();
+      agent?.destroy();
       fn(value);
     };
     // A fresh connection for every request (no reuse of a socket the server
@@ -90,7 +119,7 @@ function httpRequest(method, url, { headers = {}, body, timeoutMs, proxyEnv = pr
     try {
       agent = new lib.Agent({
         keepAlive: false,
-        ...(LOOPBACK_HOSTS.has(target.hostname) ? {} : { proxyEnv: proxyEnvFrom(proxyEnv) }),
+        ...(LOOPBACK_HOSTS.has(target.hostname) ? {} : { proxyEnv: proxyEnvForTarget(target.protocol, proxyEnv) }),
       });
       // Track the sockets the agent opens: through a proxy, the socket to the
       // proxy exists before the request gets one, and it would keep the step
@@ -108,12 +137,14 @@ function httpRequest(method, url, { headers = {}, body, timeoutMs, proxyEnv = pr
       });
     } catch (err) {
       // Node quotes the proxy URL, credentials included: do not pass it on.
+      const message = err?.message ?? String(err);
       const safe = new Error(
-        /proxy/i.test(err?.message ?? '')
-          ? 'invalid proxy setting in HTTPS_PROXY / HTTP_PROXY / NO_PROXY (the value is not shown)'
-          : stripUserinfo(err?.message ?? err),
+        message.startsWith('unsupported proxy scheme')
+          ? message
+          : /proxy/i.test(message)
+            ? PROXY_SETTING_ERROR
+            : stripUserinfo(message),
       );
-      agent?.destroy();
       done(reject, safe);
       return;
     }
@@ -124,8 +155,6 @@ function httpRequest(method, url, { headers = {}, body, timeoutMs, proxyEnv = pr
       err.name = 'TimeoutError';
       done(reject, err);
       req.destroy(err);
-      for (const socket of sockets) socket.destroy();
-      agent.destroy();
     }, timeoutMs);
     req.on('error', (err) => done(reject, err));
     req.on('response', (res) => {
@@ -395,7 +424,7 @@ async function run({
   );
 }
 
-module.exports = { run, httpRequest, proxyEnvFrom, VERSION, USER_AGENT };
+module.exports = { run, httpRequest, proxyEnvFrom, proxyEnvForTarget, VERSION, USER_AGENT };
 
 if (require.main === module) {
   run().then(

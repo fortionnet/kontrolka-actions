@@ -11,7 +11,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { execFile } = require('node:child_process');
 
-const { run, httpRequest, proxyEnvFrom, USER_AGENT } = require('./index.js');
+const { run, httpRequest, proxyEnvFrom, proxyEnvForTarget, USER_AGENT } = require('./index.js');
 
 const TOKEN = 'knt_dt_TESTtokenTESTtokenTESTtokenTESTtokenTESTtok';
 const REQUESTED_AT = '2026-12-15T10:00:00.000Z';
@@ -347,10 +347,10 @@ test('url with a trailing slash', async (t) => {
 });
 
 // End to end: the real entry point as the runner starts it (node index.js).
-function runEntryPoint(env) {
+function runEntryPoint(env, { timeout = 0 } = {}) {
   return new Promise((resolve) => {
-    execFile(process.execPath, [path.join(__dirname, 'index.js')], { env: { PATH: process.env.PATH, ...env } }, (err, stdout, stderr) =>
-      resolve({ code: err ? err.code : 0, stdout, stderr }),
+    execFile(process.execPath, [path.join(__dirname, 'index.js')], { env: { PATH: process.env.PATH, ...env }, timeout }, (err, stdout, stderr) =>
+      resolve({ code: err ? (err.killed ? 'killed' : err.code) : 0, stdout, stderr }),
     );
   });
 }
@@ -581,6 +581,118 @@ test('entry point exits after a request timeout through a silent proxy', { timeo
   });
   assert.equal(out.err, null, 'process did not exit by itself');
   assert.equal(out.stdout.trim(), 'TimeoutError');
+});
+
+// A proxy that refuses every CONNECT with `status` and keeps the connection
+// open, as Squid does after a 407.
+async function refusingProxy(status) {
+  const sockets = new Set();
+  let connects = 0;
+  const server = net.createServer((socket) => {
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+    let head = '';
+    socket.on('data', (c) => {
+      head += c;
+      if (!head.includes('\r\n\r\n')) return;
+      if (head.startsWith('CONNECT ')) connects++;
+      head = '';
+      socket.write(`HTTP/1.1 ${status} Refused\r\nContent-Length: 0\r\n\r\n`);
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  return {
+    url: `http://127.0.0.1:${server.address().port}`,
+    connects: () => connects,
+    open: () => sockets.size,
+    close: () => new Promise((resolve) => { for (const s of sockets) s.destroy(); server.close(resolve); }),
+  };
+}
+
+for (const status of [407, 403, 500]) {
+  test(`proxy that refuses CONNECT with ${status} and keeps the connection: request fails, socket closed`, { timeout: 10_000 }, async (t) => {
+    const p = await refusingProxy(status);
+    t.after(p.close);
+    await assert.rejects(
+      httpRequest('POST', 'https://kontrolka.example.invalid/api/deploy/containers/12', {
+        body: '{}',
+        timeoutMs: 5000,
+        proxyEnv: { HTTPS_PROXY: p.url },
+      }),
+      (err) => err.name !== 'TimeoutError' && new RegExp(String(status)).test(err.message),
+    );
+    assert.equal(p.connects(), 1);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(p.open(), 0, 'socket to the proxy left open');
+  });
+}
+
+test('proxy that refuses CONNECT: deploy fails at once, POST not retried', { timeout: 10_000 }, async (t) => {
+  const p = await refusingProxy(407);
+  t.after(p.close);
+  const r = await runAction({ url: 'https://kontrolka.example.invalid' }, { tag: 'sha-1' }, {
+    extraEnv: { HTTPS_PROXY: p.url },
+  });
+  assert.equal(r.code, 1);
+  assert.match(errorLine(r.log), /Deploy request failed \(.*407.*\).*not retried/);
+  assert.equal(p.connects(), 1);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(p.open(), 0, 'socket to the proxy left open');
+});
+
+test('entry point exits after a proxy refused the CONNECT', { timeout: 10_000 }, async (t) => {
+  const p = await refusingProxy(407);
+  t.after(p.close);
+  const r = await runEntryPoint({
+    INPUT_TOKEN: TOKEN,
+    INPUT_CONTAINER: '12',
+    INPUT_URL: 'https://kontrolka.example.invalid',
+    HTTPS_PROXY: p.url,
+  }, { timeout: 5000 });
+  assert.equal(r.code, 1, 'process did not exit by itself');
+  assert.match(r.stdout, /::error title=Kontrolka deploy::Deploy request failed \(.*407/);
+  assert.equal(p.connects(), 1);
+});
+
+test('proxy without a scheme is taken as http:// (as curl does)', async (t) => {
+  const p = await mockProxy();
+  t.after(p.close);
+  const res = await httpRequest('GET', 'http://kontrolka.example.invalid/x', {
+    timeoutMs: 5000,
+    proxyEnv: { http_proxy: p.url.replace('http://', '') },
+  });
+  assert.deepEqual(JSON.parse(res.text), { via: 'proxy' });
+  assert.equal(p.seen.length, 1);
+});
+
+test('proxy env for a target: the variable Node would use, scheme checked, value not shown', () => {
+  // Lower case wins, as in Node; the other protocol's variable is ignored.
+  assert.deepEqual(
+    proxyEnvForTarget('https:', { HTTPS_PROXY: 'http://a:1', https_proxy: 'b:2', HTTP_PROXY: 'socks5://c:3', NO_PROXY: '.x' }),
+    { HTTPS_PROXY: 'http://b:2', NO_PROXY: '.x' },
+  );
+  assert.deepEqual(proxyEnvForTarget('http:', { HTTP_PROXY: 'HTTPS://a:1' }), { HTTP_PROXY: 'HTTPS://a:1' });
+  assert.deepEqual(proxyEnvForTarget('https:', { NO_PROXY: '*' }), { NO_PROXY: '*' });
+  for (const value of ['socks5://alice:mysecret@p:1080', 'ftp://alice:mysecret@p:21']) {
+    assert.throws(() => proxyEnvForTarget('https:', { HTTPS_PROXY: value }), (err) => {
+      assert.match(err.message, /unsupported proxy scheme in HTTPS_PROXY/);
+      assert.ok(!err.message.includes('mysecret') && !err.message.includes('alice'), err.message);
+      return true;
+    });
+  }
+});
+
+test('unsupported proxy scheme fails the step without sending anything or printing the value', async (t) => {
+  const s = await mockServer({ POST: [{ status: 202, json: body('in_progress') }] });
+  t.after(s.close);
+  const r = await runAction({ url: 'https://kontrolka.example.invalid' }, {}, {
+    extraEnv: { HTTPS_PROXY: 'socks5://alice:mysecret@127.0.0.1:1080' },
+  });
+  assert.equal(r.code, 1);
+  assert.match(errorLine(r.log), /unsupported proxy scheme in HTTPS_PROXY/);
+  for (const text of [r.log, r.summary]) {
+    assert.ok(!text.includes('mysecret') && !text.includes('alice'), text);
+  }
 });
 
 test('invalid proxy URL: credentials are not printed', async () => {
