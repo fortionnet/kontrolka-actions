@@ -18,6 +18,8 @@
 // - Requests go through node:http(s), not fetch: fetch replays a request by
 //   itself on some answers (HTTP 421), which would send a deploy twice.
 //   Redirects are not followed, so the token goes nowhere but "url".
+//   HTTPS_PROXY / HTTP_PROXY / NO_PROXY are honoured (self-hosted
+//   runners behind a proxy), except for loopback targets.
 // - A status whose deployment.requested_at differs from the one the POST
 //   returned means another deploy replaced ours: the step fails as superseded
 //   instead of reporting someone else's deploy as its own.
@@ -27,7 +29,7 @@ const fs = require('node:fs');
 const http = require('node:http');
 const https = require('node:https');
 
-const VERSION = '1.0.0';
+const VERSION = '1.0.1';
 const USER_AGENT = `kontrolka-actions/container-deploy@${VERSION}`;
 const DEFAULT_URL = 'https://kontrolka.app';
 
@@ -49,34 +51,134 @@ const POST_HINTS = {
 const escapeData = (s) => String(s).replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A');
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
 
+// The only variables the proxy setup reads. The agent gets just these, never
+// the whole environment (which holds INPUT_TOKEN).
+const PROXY_VARS = ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'NO_PROXY', 'no_proxy'];
+const proxyEnvFrom = (env = {}) =>
+  Object.fromEntries(PROXY_VARS.filter((k) => typeof env[k] === 'string' && env[k] !== '').map((k) => [k, env[k]]));
+const PROXY_SETTING_ERROR = 'invalid proxy setting in HTTPS_PROXY / HTTP_PROXY / NO_PROXY (the value is not shown)';
+
+/**
+ * The proxy environment for one target, as the agent should see it. Picks the
+ * value Node would use (https_proxy, then HTTPS_PROXY; http_* for http
+ * targets) and checks it first, because Node silently goes direct for a value
+ * it cannot use: without a scheme it is taken as http:// (as curl does), any
+ * scheme other than http(s):// throws. The error never quotes the value.
+ */
+function proxyEnvForTarget(protocol, env = {}) {
+  const picked = proxyEnvFrom(env);
+  const [lower, upper] = protocol === 'https:' ? ['https_proxy', 'HTTPS_PROXY'] : ['http_proxy', 'HTTP_PROXY'];
+  const out = {};
+  for (const k of ['NO_PROXY', 'no_proxy']) if (picked[k]) out[k] = picked[k];
+  let value = (picked[lower] ?? picked[upper] ?? '').trim();
+  if (!value) return out;
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) value = `http://${value}`;
+  if (!/^https?:\/\//i.test(value)) {
+    throw new Error(`unsupported proxy scheme in ${upper} / ${lower}: only http:// and https:// proxies are supported (the value is not shown)`);
+  }
+  // Node matches the scheme in lower case only and goes direct for HTTP://.
+  out[upper] = value.replace(/^[a-z]+:/i, (scheme) => scheme.toLowerCase());
+  return out;
+}
+
+// Hide "user:password@" of any URL quoted in an error (e.g. a proxy URL):
+// everything up to the last "@" before the authority ends, so a user name
+// with "@" ("alice@corp.example:pw@proxy") or a password with a space is
+// hidden whole. Hiding too much is harmless, too little is not.
+const stripUserinfo = (s) => String(s).replace(/(\/\/)[^/?#\r\n]*@/g, '$1***@');
+
+/**
+ * Node's "Failed to establish tunnel … via <proxy URL>: <status line>"
+ * (ERR_PROXY_TUNNEL) quotes the proxy URL (with credentials on some Node 24
+ * releases) and the reason phrase the proxy chose. Neither goes to the log:
+ * the message is rebuilt from the status code alone.
+ */
+function proxyTunnelError(err) {
+  if (err?.code !== 'ERR_PROXY_TUNNEL' && !/establish tunnel/i.test(err?.message ?? '')) return err;
+  let status = Number.isInteger(err.statusCode) ? err.statusCode : Number(/HTTP\/[\d.]+ (\d{3})\b/.exec(err.message)?.[1]);
+  if (!(status >= 100 && status <= 599)) status = null;
+  const safe = new Error(
+    `the proxy refused the CONNECT${status ? ` (HTTP ${status})` : ''}; check HTTPS_PROXY / HTTP_PROXY and the proxy credentials (the value is not shown)`,
+  );
+  safe.code = 'ERR_PROXY_TUNNEL';
+  if (status) safe.statusCode = status;
+  return safe;
+}
+
 /**
  * Sends one HTTP request and never repeats it: no retries, no redirects.
  * Resolves to { status, headers, text }; rejects on a network error or when
- * the whole exchange takes longer than timeoutMs (err.name "TimeoutError").
+ * the whole exchange (including a proxy's CONNECT) takes longer than
+ * timeoutMs (err.name "TimeoutError").
+ * The proxy comes from proxyEnv (HTTPS_PROXY, HTTP_PROXY, NO_PROXY; upper or
+ * lower case; other variables are ignored), as Node's own NODE_USE_ENV_PROXY=1
+ * would read it; loopback targets always go direct.
  */
-function httpRequest(method, url, { headers = {}, body, timeoutMs }) {
+function httpRequest(method, url, { headers = {}, body, timeoutMs, proxyEnv = process.env }) {
   return new Promise((resolve, reject) => {
     const target = new URL(url);
     const lib = target.protocol === 'https:' ? https : http;
     const payload = body === undefined ? undefined : Buffer.from(body);
-    const req = lib.request(target, {
-      method,
-      headers: { ...headers, ...(payload ? { 'Content-Length': payload.length } : {}) },
-      agent: false, // a fresh connection: no reuse of a socket the server may have closed
-    });
-    const timer = setTimeout(() => {
-      const err = new Error(`no complete answer within ${timeoutMs / 1000} s`);
-      err.name = 'TimeoutError';
-      req.destroy(err);
-    }, timeoutMs);
     let settled = false;
+    let timer;
+    let agent;
+    const sockets = new Set();
+    // However the request ends (answer, error, timeout), close every socket
+    // the agent opened: a proxy that refuses the CONNECT (407, 403, …) may keep
+    // its connection open, and an open socket keeps the step running.
     const done = (fn, value) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      for (const socket of sockets) socket.destroy();
+      agent?.destroy();
       fn(value);
     };
-    req.on('error', (err) => done(reject, err));
+    // A fresh connection for every request (no reuse of a socket the server
+    // may have closed). A custom agent ignores the global proxy setup, so the
+    // proxy environment is handed to it explicitly (Node >= 22.21 / 24.5).
+    let req;
+    try {
+      agent = new lib.Agent({
+        keepAlive: false,
+        ...(LOOPBACK_HOSTS.has(target.hostname) ? {} : { proxyEnv: proxyEnvForTarget(target.protocol, proxyEnv) }),
+      });
+      // Track the sockets the agent opens: through a proxy, the socket to the
+      // proxy exists before the request gets one, and it would keep the step
+      // alive after a timeout if left open.
+      const createConnection = agent.createConnection;
+      agent.createConnection = function trackedCreateConnection(...args) {
+        const socket = createConnection.apply(this, args);
+        if (socket) sockets.add(socket);
+        return socket;
+      };
+      req = lib.request(target, {
+        method,
+        headers: { ...headers, ...(payload ? { 'Content-Length': payload.length } : {}) },
+        agent,
+      });
+    } catch (err) {
+      // Node quotes the proxy URL, credentials included: do not pass it on.
+      const message = err?.message ?? String(err);
+      const safe = new Error(
+        message.startsWith('unsupported proxy scheme')
+          ? message
+          : /proxy/i.test(message)
+            ? PROXY_SETTING_ERROR
+            : stripUserinfo(message),
+      );
+      done(reject, safe);
+      return;
+    }
+    // Reject right away: while a proxy has not answered the CONNECT, the
+    // request has no socket yet and destroying it emits no "error".
+    timer = setTimeout(() => {
+      const err = new Error(`no complete answer within ${timeoutMs / 1000} s`);
+      err.name = 'TimeoutError';
+      done(reject, err);
+      req.destroy(err);
+    }, timeoutMs);
+    req.on('error', (err) => done(reject, proxyTunnelError(err)));
     req.on('response', (res) => {
       const chunks = [];
       res.on('data', (c) => chunks.push(c));
@@ -91,6 +193,9 @@ function httpRequest(method, url, { headers = {}, body, timeoutMs }) {
 }
 
 const oneLine = (s) => String(s).replace(/[\r\n]+/g, ' ');
+// The runner also takes the legacy "##[command]" syntax anywhere in a line:
+// break it up in everything this action prints.
+const noLegacyCommand = (s) => String(s).replace(/##\[/g, '# #[');
 const mdCode = (s) => (s == null || s === '' ? '–' : `\`${oneLine(s).replace(/`/g, "'").replace(/\|/g, '\\|')}\``);
 
 function defaultSleep(ms) {
@@ -106,11 +211,12 @@ async function run({
   request = httpRequest,
   sleep = defaultSleep,
   now = Date.now,
-  log = (line) => process.stdout.write(`${line}\n`),
+  log: rawLog = (line) => process.stdout.write(`${line}\n`),
   pollMs = POLL_MS,
   postRetryMs = POST_RETRY_MS,
   requestTimeoutMs = REQUEST_TIMEOUT_MS,
 } = {}) {
+  const log = (line) => rawLog(noLegacyCommand(line));
   const input = (name) => (env[`INPUT_${name.replace(/ /g, '_').toUpperCase()}`] || '').trim();
 
   const outputs = {};
@@ -176,6 +282,7 @@ async function run({
       },
       body: body ? JSON.stringify(body) : undefined,
       timeoutMs,
+      proxyEnv: proxyEnvFrom(env),
     });
     let json = null;
     try {
@@ -187,7 +294,7 @@ async function run({
   }
 
   const describeError = (err) =>
-    oneLine(err?.name === 'TimeoutError' ? 'timeout' : err?.cause?.message || err?.message || String(err));
+    oneLine(stripUserinfo(err?.name === 'TimeoutError' ? 'timeout' : err?.cause?.message || err?.message || String(err)));
 
   // --- inputs ---------------------------------------------------------------
   token = input('token');
@@ -195,7 +302,8 @@ async function run({
   const tag = oneLine(input('tag'));
   const waitRaw = input('wait').toLowerCase() || 'true';
   const timeoutRaw = input('timeout') || '600';
-  const base = (input('url') || DEFAULT_URL).replace(/\/+$/, '');
+  const rawUrl = input('url') || DEFAULT_URL;
+  const base = rawUrl.replace(/\/+$/, '');
 
   if (!token) {
     return fail('Input "token" is empty: is the secret set for this repository (or environment), and is the workflow allowed to read it?');
@@ -227,7 +335,8 @@ async function run({
   if (parsedBase.protocol === 'http:' && !LOOPBACK_HOSTS.has(parsedBase.hostname)) {
     return fail(`Input "url" must use https (http is allowed only for localhost), got "${oneLine(base)}".`);
   }
-  if (parsedBase.search || parsedBase.hash || parsedBase.username || parsedBase.password) {
+  // A bare "?" or "#" leaves URL.search / URL.hash empty: check the text too.
+  if (/[?#]/.test(rawUrl) || parsedBase.search || parsedBase.hash || parsedBase.username || parsedBase.password) {
     return fail(`Input "url" must be a plain base URL without credentials, query or fragment, got "${oneLine(parsedBase.origin + parsedBase.pathname)}".`);
   }
 
@@ -337,7 +446,7 @@ async function run({
   );
 }
 
-module.exports = { run, httpRequest, VERSION, USER_AGENT };
+module.exports = { run, httpRequest, proxyEnvFrom, proxyEnvForTarget, proxyTunnelError, stripUserinfo, VERSION, USER_AGENT };
 
 if (require.main === module) {
   run().then(
@@ -345,7 +454,7 @@ if (require.main === module) {
       process.exitCode = code;
     },
     (err) => {
-      process.stdout.write(`::error title=Kontrolka deploy::${escapeData(err?.stack || String(err))}\n`);
+      process.stdout.write(`${noLegacyCommand(`::error title=Kontrolka deploy::${escapeData(stripUserinfo(err?.stack || String(err)))}`)}\n`);
       process.exitCode = 1;
     },
   );

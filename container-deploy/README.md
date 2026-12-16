@@ -71,6 +71,19 @@ it is replaced by `***` before the page is quoted in the error and the summary.
 A single request can take up to 60 s, so the step may run a little longer than
 `timeout`; set `timeout-minutes` on the step as a hard bound.
 
+On self-hosted runners behind a proxy, the step uses `HTTPS_PROXY` / `HTTP_PROXY`
+and `NO_PROXY` (upper or lower case) from the environment, through Node.js's built-in
+proxy support (Node's `NO_PROXY` rules: `.example.com` matches subdomains, `example.com`
+only that host); `localhost` is always reached directly. The 60 s limit per request
+includes the proxy's `CONNECT`, so a proxy that does not answer fails the step instead
+of hanging it; a proxy that refuses the `CONNECT` (e.g. `407` for missing or wrong
+credentials) fails it at once, with only the HTTP status in the log (neither the proxy
+URL nor the proxy's reason text is shown). A proxy given without a scheme (`proxy:3128`)
+is taken as `http://`, as curl does, and the scheme may be in any case (`HTTP://`);
+only `http://` and `https://` proxies are supported. An
+invalid proxy URL or any other scheme (`socks5://`, …) fails the step without printing
+the value (it may contain the proxy's password).
+
 ## Examples
 
 ### Restart after pushing a new image of the same tag
