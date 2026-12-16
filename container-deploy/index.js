@@ -51,43 +51,82 @@ const POST_HINTS = {
 const escapeData = (s) => String(s).replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A');
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
 
+// The only variables the proxy setup reads. The agent gets just these, never
+// the whole environment (which holds INPUT_TOKEN).
+const PROXY_VARS = ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'NO_PROXY', 'no_proxy'];
+const proxyEnvFrom = (env = {}) =>
+  Object.fromEntries(PROXY_VARS.filter((k) => typeof env[k] === 'string' && env[k] !== '').map((k) => [k, env[k]]));
+// Hide "user:password@" of any URL quoted in an error (e.g. a proxy URL).
+const stripUserinfo = (s) => String(s).replace(/(\/\/)[^\s/@]*@/g, '$1***@');
+
 /**
  * Sends one HTTP request and never repeats it: no retries, no redirects.
  * Resolves to { status, headers, text }; rejects on a network error or when
- * the whole exchange takes longer than timeoutMs (err.name "TimeoutError").
+ * the whole exchange (including a proxy's CONNECT) takes longer than
+ * timeoutMs (err.name "TimeoutError").
  * The proxy comes from proxyEnv (HTTPS_PROXY, HTTP_PROXY, NO_PROXY; upper or
- * lower case), as Node's own NODE_USE_ENV_PROXY=1 would read it; loopback
- * targets always go direct.
+ * lower case; other variables are ignored), as Node's own NODE_USE_ENV_PROXY=1
+ * would read it; loopback targets always go direct.
  */
 function httpRequest(method, url, { headers = {}, body, timeoutMs, proxyEnv = process.env }) {
   return new Promise((resolve, reject) => {
     const target = new URL(url);
     const lib = target.protocol === 'https:' ? https : http;
     const payload = body === undefined ? undefined : Buffer.from(body);
-    // A fresh connection for every request (no reuse of a socket the server
-    // may have closed). A custom agent ignores the global proxy setup, so the
-    // proxy environment is handed to it explicitly (Node >= 22.21 / 24.5).
-    const agent = new lib.Agent({
-      keepAlive: false,
-      ...(LOOPBACK_HOSTS.has(target.hostname) ? {} : { proxyEnv }),
-    });
-    const req = lib.request(target, {
-      method,
-      headers: { ...headers, ...(payload ? { 'Content-Length': payload.length } : {}) },
-      agent,
-    });
-    const timer = setTimeout(() => {
-      const err = new Error(`no complete answer within ${timeoutMs / 1000} s`);
-      err.name = 'TimeoutError';
-      req.destroy(err);
-    }, timeoutMs);
     let settled = false;
+    let timer;
+    let agent;
+    const sockets = new Set();
     const done = (fn, value) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       fn(value);
     };
+    // A fresh connection for every request (no reuse of a socket the server
+    // may have closed). A custom agent ignores the global proxy setup, so the
+    // proxy environment is handed to it explicitly (Node >= 22.21 / 24.5).
+    let req;
+    try {
+      agent = new lib.Agent({
+        keepAlive: false,
+        ...(LOOPBACK_HOSTS.has(target.hostname) ? {} : { proxyEnv: proxyEnvFrom(proxyEnv) }),
+      });
+      // Track the sockets the agent opens: through a proxy, the socket to the
+      // proxy exists before the request gets one, and it would keep the step
+      // alive after a timeout if left open.
+      const createConnection = agent.createConnection;
+      agent.createConnection = function trackedCreateConnection(...args) {
+        const socket = createConnection.apply(this, args);
+        if (socket) sockets.add(socket);
+        return socket;
+      };
+      req = lib.request(target, {
+        method,
+        headers: { ...headers, ...(payload ? { 'Content-Length': payload.length } : {}) },
+        agent,
+      });
+    } catch (err) {
+      // Node quotes the proxy URL, credentials included: do not pass it on.
+      const safe = new Error(
+        /proxy/i.test(err?.message ?? '')
+          ? 'invalid proxy setting in HTTPS_PROXY / HTTP_PROXY / NO_PROXY (the value is not shown)'
+          : stripUserinfo(err?.message ?? err),
+      );
+      agent?.destroy();
+      done(reject, safe);
+      return;
+    }
+    // Reject right away: while a proxy has not answered the CONNECT, the
+    // request has no socket yet and destroying it emits no "error".
+    timer = setTimeout(() => {
+      const err = new Error(`no complete answer within ${timeoutMs / 1000} s`);
+      err.name = 'TimeoutError';
+      done(reject, err);
+      req.destroy(err);
+      for (const socket of sockets) socket.destroy();
+      agent.destroy();
+    }, timeoutMs);
     req.on('error', (err) => done(reject, err));
     req.on('response', (res) => {
       const chunks = [];
@@ -192,6 +231,7 @@ async function run({
       },
       body: body ? JSON.stringify(body) : undefined,
       timeoutMs,
+      proxyEnv: proxyEnvFrom(env),
     });
     let json = null;
     try {
@@ -203,7 +243,7 @@ async function run({
   }
 
   const describeError = (err) =>
-    oneLine(err?.name === 'TimeoutError' ? 'timeout' : err?.cause?.message || err?.message || String(err));
+    oneLine(stripUserinfo(err?.name === 'TimeoutError' ? 'timeout' : err?.cause?.message || err?.message || String(err)));
 
   // --- inputs ---------------------------------------------------------------
   token = input('token');
@@ -355,7 +395,7 @@ async function run({
   );
 }
 
-module.exports = { run, httpRequest, VERSION, USER_AGENT };
+module.exports = { run, httpRequest, proxyEnvFrom, VERSION, USER_AGENT };
 
 if (require.main === module) {
   run().then(
@@ -363,7 +403,7 @@ if (require.main === module) {
       process.exitCode = code;
     },
     (err) => {
-      process.stdout.write(`::error title=Kontrolka deploy::${escapeData(err?.stack || String(err))}\n`);
+      process.stdout.write(`${noLegacyCommand(`::error title=Kontrolka deploy::${escapeData(stripUserinfo(err?.stack || String(err)))}`)}\n`);
       process.exitCode = 1;
     },
   );

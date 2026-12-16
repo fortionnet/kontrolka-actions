@@ -5,12 +5,13 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
+const net = require('node:net');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { execFile } = require('node:child_process');
 
-const { run, httpRequest, USER_AGENT } = require('./index.js');
+const { run, httpRequest, proxyEnvFrom, USER_AGENT } = require('./index.js');
 
 const TOKEN = 'knt_dt_TESTtokenTESTtokenTESTtokenTESTtokenTESTtok';
 const REQUESTED_AT = '2026-12-15T10:00:00.000Z';
@@ -64,7 +65,7 @@ async function mockServer(routes) {
  * Runs the action with a fake clock: sleeping advances time instantly (plus
  * `lateMs`, to simulate a timer that fires late).
  */
-async function runAction(server, inputs = {}, { lateMs = 0, ...opts } = {}) {
+async function runAction(server, inputs = {}, { lateMs = 0, extraEnv = {}, ...opts } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kontrolka-deploy-test-'));
   const outputFile = path.join(dir, 'output');
   const summaryFile = path.join(dir, 'summary');
@@ -79,6 +80,7 @@ async function runAction(server, inputs = {}, { lateMs = 0, ...opts } = {}) {
     INPUT_URL: server.url,
     GITHUB_OUTPUT: outputFile,
     GITHUB_STEP_SUMMARY: summaryFile,
+    ...extraEnv,
   };
   for (const [k, v] of Object.entries(inputs)) env[`INPUT_${k.toUpperCase()}`] = v;
 
@@ -518,4 +520,108 @@ test('loopback targets bypass the proxy', async (t) => {
   const localhost = await httpRequest('GET', `${s.url.replace('127.0.0.1', 'localhost')}/x`, { timeoutMs: 5000, proxyEnv: { HTTP_PROXY: p.url } });
   assert.deepEqual(JSON.parse(localhost.text), { via: 'direct' });
   assert.equal(p.seen.length, 0);
+});
+
+// A proxy that accepts connections and never answers (no reply to CONNECT).
+async function silentProxy() {
+  const sockets = new Set();
+  const server = net.createServer((socket) => {
+    socket.resume(); // read (and ignore) the CONNECT, so a close is noticed
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  let connections = 0;
+  server.on('connection', () => connections++);
+  return {
+    url: `http://127.0.0.1:${server.address().port}`,
+    connections: () => connections,
+    open: () => sockets.size,
+    close: () => new Promise((resolve) => { for (const s of sockets) s.destroy(); server.close(resolve); }),
+  };
+}
+
+test('proxy that never answers CONNECT: request times out', { timeout: 10_000 }, async (t) => {
+  const p = await silentProxy();
+  t.after(p.close);
+  const started = Date.now();
+  await assert.rejects(
+    httpRequest('POST', 'https://kontrolka.example.invalid/api/deploy/containers/12', {
+      body: '{}',
+      timeoutMs: 300,
+      proxyEnv: { HTTPS_PROXY: p.url },
+    }),
+    { name: 'TimeoutError' },
+  );
+  assert.ok(Date.now() - started < 3000, 'timeout not honoured');
+  assert.equal(p.connections(), 1);
+  // The socket to the proxy is closed too, or it would keep the step running.
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(p.open(), 0, 'socket to the proxy left open');
+});
+
+test('proxy that never answers CONNECT: deploy fails with timeout, POST not retried', { timeout: 10_000 }, async (t) => {
+  const p = await silentProxy();
+  t.after(p.close);
+  const r = await runAction({ url: 'https://kontrolka.example.invalid' }, { tag: 'sha-1' }, {
+    requestTimeoutMs: 300,
+    extraEnv: { HTTPS_PROXY: p.url },
+  });
+  assert.equal(r.code, 1);
+  assert.match(errorLine(r.log), /Deploy request failed \(timeout\).*not retried/);
+  assert.equal(p.connections(), 1);
+});
+
+test('entry point exits after a request timeout through a silent proxy', { timeout: 10_000 }, async (t) => {
+  const p = await silentProxy();
+  t.after(p.close);
+  const script = `require(${JSON.stringify(path.join(__dirname, 'index.js'))}).httpRequest('GET', 'https://kontrolka.example.invalid/', { timeoutMs: 200, proxyEnv: { HTTPS_PROXY: ${JSON.stringify(p.url)} } }).catch((e) => console.log(e.name))`;
+  const out = await new Promise((resolve) => {
+    execFile(process.execPath, ['-e', script], { timeout: 5000 }, (err, stdout) => resolve({ err, stdout }));
+  });
+  assert.equal(out.err, null, 'process did not exit by itself');
+  assert.equal(out.stdout.trim(), 'TimeoutError');
+});
+
+test('invalid proxy URL: credentials are not printed', async () => {
+  const r = await runAction({ url: 'https://kontrolka.example.invalid' }, {}, {
+    extraEnv: { HTTPS_PROXY: 'http://alice:mysecret@proxy.example.invalid:bad' },
+  });
+  assert.equal(r.code, 1);
+  assert.match(errorLine(r.log), /invalid proxy setting in HTTPS_PROXY/);
+  for (const text of [r.log, r.summary]) {
+    assert.ok(!text.includes('mysecret') && !text.includes('alice'), text);
+  }
+});
+
+test('the proxy setup gets only the proxy variables, not the whole environment', async () => {
+  assert.deepEqual(
+    proxyEnvFrom({ INPUT_TOKEN: TOKEN, PATH: '/bin', HTTPS_PROXY: 'http://p:1', no_proxy: '.invalid', HTTP_PROXY: '' }),
+    { HTTPS_PROXY: 'http://p:1', no_proxy: '.invalid' },
+  );
+  const seen = [];
+  const r = await runAction({ url: 'https://kontrolka.example.invalid' }, {}, {
+    extraEnv: { HTTPS_PROXY: 'http://proxy.example.invalid:3128' },
+    request: async (method, url, opts) => {
+      seen.push(opts.proxyEnv);
+      return { status: 401, headers: {}, text: '{}' };
+    },
+  });
+  assert.equal(r.code, 1);
+  assert.deepEqual(seen, [{ HTTPS_PROXY: 'http://proxy.example.invalid:3128' }]);
+});
+
+test('entry point: an unexpected error cannot inject a legacy ##[command]', async (t) => {
+  const s = await mockServer({ POST: [{ status: 401, json: { error: 'Unauthorized' } }] });
+  t.after(s.close);
+  const r = await runEntryPoint({
+    INPUT_TOKEN: TOKEN,
+    INPUT_CONTAINER: '12',
+    INPUT_URL: s.url,
+    // Writing the summary throws, with the path in the message.
+    GITHUB_STEP_SUMMARY: path.join(os.tmpdir(), 'kontrolka-missing-dir', '##[warning]injected', 'summary'),
+  });
+  assert.equal(r.code, 1);
+  assert.match(r.stdout, /::error title=Kontrolka deploy::.*ENOENT/);
+  assert.ok(!r.stdout.includes('##['), r.stdout);
 });

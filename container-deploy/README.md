@@ -74,7 +74,10 @@ A single request can take up to 60 s, so the step may run a little longer than
 On self-hosted runners behind a proxy, the step uses `HTTPS_PROXY` / `HTTP_PROXY`
 and `NO_PROXY` (upper or lower case) from the environment, through Node.js's built-in
 proxy support (Node's `NO_PROXY` rules: `.example.com` matches subdomains, `example.com`
-only that host); `localhost` is always reached directly.
+only that host); `localhost` is always reached directly. The 60 s limit per request
+includes the proxy's `CONNECT`, so a proxy that does not answer fails the step instead
+of hanging it. An invalid proxy URL fails the step without printing the value (it may
+contain the proxy's password).
 
 ## Examples
 
