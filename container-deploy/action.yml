@@ -1,0 +1,45 @@
+name: Kontrolka container deploy
+description: Deploy a Kontrolka container (restart, or switch to an image tag) and wait until it runs.
+author: Fortion
+branding:
+  icon: upload-cloud
+  color: blue
+inputs:
+  token:
+    description: The container's deploy token (knt_dt_…). Keep it in a secret.
+    required: true
+  container:
+    description: >-
+      Numeric container id, as shown next to the deploy token in Kontrolka. Must
+      match the token: another container's token is refused (HTTP 401).
+    required: true
+  tag:
+    description: >-
+      Image tag to deploy (e.g. sha-<commit>). Empty = restart the container,
+      which pulls a newer image of its current tag.
+    required: false
+    default: ''
+  wait:
+    description: Wait until the deploy succeeds or fails ("true" or "false").
+    required: false
+    default: 'true'
+  timeout:
+    description: Seconds to wait for the deploy, counted from before the deploy request.
+    required: false
+    default: '600'
+  url:
+    description: Kontrolka base URL. Change it only to deploy to another Kontrolka instance (e.g. staging).
+    required: false
+    default: https://kontrolka.app
+outputs:
+  phase:
+    description: Deployment phase at the end of the step (succeeded, failed; in_progress when wait is false or on timeout).
+  tag:
+    description: The container's tag after the deploy.
+  image-digest:
+    description: Digest of the image the new container runs (only when the step waited for success).
+  requested-at:
+    description: Timestamp identifying this deploy in Kontrolka.
+runs:
+  using: node24
+  main: index.js
