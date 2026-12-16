@@ -18,6 +18,8 @@
 // - Requests go through node:http(s), not fetch: fetch replays a request by
 //   itself on some answers (HTTP 421), which would send a deploy twice.
 //   Redirects are not followed, so the token goes nowhere but "url".
+//   HTTPS_PROXY / HTTP_PROXY / NO_PROXY are honoured (self-hosted
+//   runners behind a proxy), except for loopback targets.
 // - A status whose deployment.requested_at differs from the one the POST
 //   returned means another deploy replaced ours: the step fails as superseded
 //   instead of reporting someone else's deploy as its own.
@@ -27,7 +29,7 @@ const fs = require('node:fs');
 const http = require('node:http');
 const https = require('node:https');
 
-const VERSION = '1.0.0';
+const VERSION = '1.0.1';
 const USER_AGENT = `kontrolka-actions/container-deploy@${VERSION}`;
 const DEFAULT_URL = 'https://kontrolka.app';
 
@@ -53,16 +55,26 @@ const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
  * Sends one HTTP request and never repeats it: no retries, no redirects.
  * Resolves to { status, headers, text }; rejects on a network error or when
  * the whole exchange takes longer than timeoutMs (err.name "TimeoutError").
+ * The proxy comes from proxyEnv (HTTPS_PROXY, HTTP_PROXY, NO_PROXY; upper or
+ * lower case), as Node's own NODE_USE_ENV_PROXY=1 would read it; loopback
+ * targets always go direct.
  */
-function httpRequest(method, url, { headers = {}, body, timeoutMs }) {
+function httpRequest(method, url, { headers = {}, body, timeoutMs, proxyEnv = process.env }) {
   return new Promise((resolve, reject) => {
     const target = new URL(url);
     const lib = target.protocol === 'https:' ? https : http;
     const payload = body === undefined ? undefined : Buffer.from(body);
+    // A fresh connection for every request (no reuse of a socket the server
+    // may have closed). A custom agent ignores the global proxy setup, so the
+    // proxy environment is handed to it explicitly (Node >= 22.21 / 24.5).
+    const agent = new lib.Agent({
+      keepAlive: false,
+      ...(LOOPBACK_HOSTS.has(target.hostname) ? {} : { proxyEnv }),
+    });
     const req = lib.request(target, {
       method,
       headers: { ...headers, ...(payload ? { 'Content-Length': payload.length } : {}) },
-      agent: false, // a fresh connection: no reuse of a socket the server may have closed
+      agent,
     });
     const timer = setTimeout(() => {
       const err = new Error(`no complete answer within ${timeoutMs / 1000} s`);
@@ -91,6 +103,9 @@ function httpRequest(method, url, { headers = {}, body, timeoutMs }) {
 }
 
 const oneLine = (s) => String(s).replace(/[\r\n]+/g, ' ');
+// The runner also takes the legacy "##[command]" syntax anywhere in a line:
+// break it up in everything this action prints.
+const noLegacyCommand = (s) => String(s).replace(/##\[/g, '# #[');
 const mdCode = (s) => (s == null || s === '' ? '–' : `\`${oneLine(s).replace(/`/g, "'").replace(/\|/g, '\\|')}\``);
 
 function defaultSleep(ms) {
@@ -106,11 +121,12 @@ async function run({
   request = httpRequest,
   sleep = defaultSleep,
   now = Date.now,
-  log = (line) => process.stdout.write(`${line}\n`),
+  log: rawLog = (line) => process.stdout.write(`${line}\n`),
   pollMs = POLL_MS,
   postRetryMs = POST_RETRY_MS,
   requestTimeoutMs = REQUEST_TIMEOUT_MS,
 } = {}) {
+  const log = (line) => rawLog(noLegacyCommand(line));
   const input = (name) => (env[`INPUT_${name.replace(/ /g, '_').toUpperCase()}`] || '').trim();
 
   const outputs = {};
@@ -195,7 +211,8 @@ async function run({
   const tag = oneLine(input('tag'));
   const waitRaw = input('wait').toLowerCase() || 'true';
   const timeoutRaw = input('timeout') || '600';
-  const base = (input('url') || DEFAULT_URL).replace(/\/+$/, '');
+  const rawUrl = input('url') || DEFAULT_URL;
+  const base = rawUrl.replace(/\/+$/, '');
 
   if (!token) {
     return fail('Input "token" is empty: is the secret set for this repository (or environment), and is the workflow allowed to read it?');
@@ -227,7 +244,8 @@ async function run({
   if (parsedBase.protocol === 'http:' && !LOOPBACK_HOSTS.has(parsedBase.hostname)) {
     return fail(`Input "url" must use https (http is allowed only for localhost), got "${oneLine(base)}".`);
   }
-  if (parsedBase.search || parsedBase.hash || parsedBase.username || parsedBase.password) {
+  // A bare "?" or "#" leaves URL.search / URL.hash empty: check the text too.
+  if (/[?#]/.test(rawUrl) || parsedBase.search || parsedBase.hash || parsedBase.username || parsedBase.password) {
     return fail(`Input "url" must be a plain base URL without credentials, query or fragment, got "${oneLine(parsedBase.origin + parsedBase.pathname)}".`);
   }
 

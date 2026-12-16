@@ -10,7 +10,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { execFile } = require('node:child_process');
 
-const { run, USER_AGENT } = require('./index.js');
+const { run, httpRequest, USER_AGENT } = require('./index.js');
 
 const TOKEN = 'knt_dt_TESTtokenTESTtokenTESTtokenTESTtokenTESTtok';
 const REQUESTED_AT = '2026-12-15T10:00:00.000Z';
@@ -322,6 +322,9 @@ for (const [name, inputs, pattern] of [
   ['invalid url', { url: 'kontrolka.app' }, /Input "url" must be an http\(s\) URL/],
   ['plain http to a remote host', { url: 'http://kontrolka.example.invalid' }, /Input "url" must use https \(http is allowed only for localhost\)/],
   ['url with credentials', { url: 'https://user:pw@kontrolka.example.invalid' }, /Input "url" must be a plain base URL/],
+  ['url ending with a bare "?"', { url: 'https://kontrolka.example.invalid?' }, /Input "url" must be a plain base URL/],
+  ['url ending with a bare "#"', { url: 'https://kontrolka.example.invalid#' }, /Input "url" must be a plain base URL/],
+  ['url with a bare "?" before the path', { url: 'https://kontrolka.example.invalid?/' }, /Input "url" must be a plain base URL/],
 ]) {
   test(`input validation: ${name}`, async (t) => {
     const s = await mockServer({});
@@ -452,4 +455,67 @@ test('line breaks in the tag and in server values cannot inject workflow command
   assert.equal(r.code, 0, r.log);
   assert.equal(JSON.parse(s.requests[0].body).tag, 'sha-1 ::warning::injected');
   assert.ok(!r.log.split('\n').some((l) => l.startsWith('::warning')), r.log);
+});
+
+test('legacy ##[command] syntax in the tag and in server values is broken up', async (t) => {
+  const s = await mockServer({
+    POST: [{ status: 202, json: body('in_progress', { requestedAt: `${REQUESTED_AT} ##[warning]injected` }) }],
+    GET: [{ status: 200, json: body('in_progress', { requestedAt: `${REQUESTED_AT} ##[warning]injected`, state: 'x ##[error]injected' }) },
+      { status: 200, json: body('succeeded', { requestedAt: `${REQUESTED_AT} ##[warning]injected`, digest: 'sha256:abc ##[group]injected' }) }],
+  });
+  t.after(s.close);
+  const r = await runAction(s, { tag: 'sha-1##[warning]injected' });
+  assert.equal(r.code, 0, r.log);
+  assert.equal(JSON.parse(s.requests[0].body).tag, 'sha-1##[warning]injected', 'the value sent to Kontrolka is unchanged');
+  assert.ok(!r.log.includes('##['), r.log);
+  assert.match(r.log, /sha-1# #\[warning\]injected/);
+});
+
+test('legacy ##[command] syntax in an error message is broken up', async (t) => {
+  const s = await mockServer({ POST: [{ status: 400, json: { error: 'bad tag ##[warning]injected' } }] });
+  t.after(s.close);
+  const r = await runAction(s, { tag: 'x' });
+  assert.equal(r.code, 1);
+  assert.ok(!r.log.includes('##['), r.log);
+  assert.match(errorLine(r.log), /bad tag # #\[warning\]injected/);
+});
+
+// A minimal forward proxy for plain http: answers absolute-form requests itself.
+async function mockProxy() {
+  const seen = [];
+  const server = http.createServer((req, res) => {
+    seen.push({ method: req.method, url: req.url });
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ via: 'proxy' }));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  return {
+    url: `http://127.0.0.1:${server.address().port}`,
+    seen,
+    close: () => new Promise((resolve) => { server.closeAllConnections(); server.close(resolve); }),
+  };
+}
+
+test('requests go through HTTP_PROXY / HTTPS_PROXY from the environment', async (t) => {
+  const p = await mockProxy();
+  t.after(p.close);
+  const res = await httpRequest('GET', 'http://kontrolka.example.invalid/api/deploy/containers/12', {
+    timeoutMs: 5000,
+    proxyEnv: { HTTP_PROXY: p.url },
+  });
+  assert.equal(res.status, 200);
+  assert.deepEqual(JSON.parse(res.text), { via: 'proxy' });
+  assert.deepEqual(p.seen, [{ method: 'GET', url: 'http://kontrolka.example.invalid/api/deploy/containers/12' }]);
+});
+
+test('loopback targets bypass the proxy', async (t) => {
+  const p = await mockProxy();
+  t.after(p.close);
+  const s = await mockServer({ GET: [{ status: 200, json: { via: 'direct' } }] });
+  t.after(s.close);
+  const direct = await httpRequest('GET', `${s.url}/x`, { timeoutMs: 5000, proxyEnv: { HTTP_PROXY: p.url } });
+  assert.deepEqual(JSON.parse(direct.text), { via: 'direct' });
+  const localhost = await httpRequest('GET', `${s.url.replace('127.0.0.1', 'localhost')}/x`, { timeoutMs: 5000, proxyEnv: { HTTP_PROXY: p.url } });
+  assert.deepEqual(JSON.parse(localhost.text), { via: 'direct' });
+  assert.equal(p.seen.length, 0);
 });

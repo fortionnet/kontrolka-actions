@@ -71,6 +71,11 @@ it is replaced by `***` before the page is quoted in the error and the summary.
 A single request can take up to 60 s, so the step may run a little longer than
 `timeout`; set `timeout-minutes` on the step as a hard bound.
 
+On self-hosted runners behind a proxy, the step uses `HTTPS_PROXY` / `HTTP_PROXY`
+and `NO_PROXY` (upper or lower case) from the environment, through Node.js's built-in
+proxy support (Node's `NO_PROXY` rules: `.example.com` matches subdomains, `example.com`
+only that host); `localhost` is always reached directly.
+
 ## Examples
 
 ### Restart after pushing a new image of the same tag
