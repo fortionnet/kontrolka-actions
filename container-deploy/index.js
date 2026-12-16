@@ -76,12 +76,34 @@ function proxyEnvForTarget(protocol, env = {}) {
   if (!/^https?:\/\//i.test(value)) {
     throw new Error(`unsupported proxy scheme in ${upper} / ${lower}: only http:// and https:// proxies are supported (the value is not shown)`);
   }
-  out[upper] = value;
+  // Node matches the scheme in lower case only and goes direct for HTTP://.
+  out[upper] = value.replace(/^[a-z]+:/i, (scheme) => scheme.toLowerCase());
   return out;
 }
 
-// Hide "user:password@" of any URL quoted in an error (e.g. a proxy URL).
-const stripUserinfo = (s) => String(s).replace(/(\/\/)[^\s/@]*@/g, '$1***@');
+// Hide "user:password@" of any URL quoted in an error (e.g. a proxy URL):
+// everything up to the last "@" before the authority ends, so a user name
+// with "@" ("alice@corp.example:pw@proxy") or a password with a space is
+// hidden whole. Hiding too much is harmless, too little is not.
+const stripUserinfo = (s) => String(s).replace(/(\/\/)[^/?#\r\n]*@/g, '$1***@');
+
+/**
+ * Node's "Failed to establish tunnel … via <proxy URL>: <status line>"
+ * (ERR_PROXY_TUNNEL) quotes the proxy URL (with credentials on some Node 24
+ * releases) and the reason phrase the proxy chose. Neither goes to the log:
+ * the message is rebuilt from the status code alone.
+ */
+function proxyTunnelError(err) {
+  if (err?.code !== 'ERR_PROXY_TUNNEL' && !/establish tunnel/i.test(err?.message ?? '')) return err;
+  let status = Number.isInteger(err.statusCode) ? err.statusCode : Number(/HTTP\/[\d.]+ (\d{3})\b/.exec(err.message)?.[1]);
+  if (!(status >= 100 && status <= 599)) status = null;
+  const safe = new Error(
+    `the proxy refused the CONNECT${status ? ` (HTTP ${status})` : ''}; check HTTPS_PROXY / HTTP_PROXY and the proxy credentials (the value is not shown)`,
+  );
+  safe.code = 'ERR_PROXY_TUNNEL';
+  if (status) safe.statusCode = status;
+  return safe;
+}
 
 /**
  * Sends one HTTP request and never repeats it: no retries, no redirects.
@@ -156,7 +178,7 @@ function httpRequest(method, url, { headers = {}, body, timeoutMs, proxyEnv = pr
       done(reject, err);
       req.destroy(err);
     }, timeoutMs);
-    req.on('error', (err) => done(reject, err));
+    req.on('error', (err) => done(reject, proxyTunnelError(err)));
     req.on('response', (res) => {
       const chunks = [];
       res.on('data', (c) => chunks.push(c));
@@ -424,7 +446,7 @@ async function run({
   );
 }
 
-module.exports = { run, httpRequest, proxyEnvFrom, proxyEnvForTarget, VERSION, USER_AGENT };
+module.exports = { run, httpRequest, proxyEnvFrom, proxyEnvForTarget, proxyTunnelError, stripUserinfo, VERSION, USER_AGENT };
 
 if (require.main === module) {
   run().then(

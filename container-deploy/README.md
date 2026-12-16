@@ -77,8 +77,10 @@ proxy support (Node's `NO_PROXY` rules: `.example.com` matches subdomains, `exam
 only that host); `localhost` is always reached directly. The 60 s limit per request
 includes the proxy's `CONNECT`, so a proxy that does not answer fails the step instead
 of hanging it; a proxy that refuses the `CONNECT` (e.g. `407` for missing or wrong
-credentials) fails it at once. A proxy given without a scheme (`proxy:3128`) is taken
-as `http://`, as curl does; only `http://` and `https://` proxies are supported. An
+credentials) fails it at once, with only the HTTP status in the log (neither the proxy
+URL nor the proxy's reason text is shown). A proxy given without a scheme (`proxy:3128`)
+is taken as `http://`, as curl does, and the scheme may be in any case (`HTTP://`);
+only `http://` and `https://` proxies are supported. An
 invalid proxy URL or any other scheme (`socks5://`, …) fails the step without printing
 the value (it may contain the proxy's password).
 

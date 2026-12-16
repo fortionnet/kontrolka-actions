@@ -11,7 +11,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { execFile } = require('node:child_process');
 
-const { run, httpRequest, proxyEnvFrom, proxyEnvForTarget, USER_AGENT } = require('./index.js');
+const { run, httpRequest, proxyEnvFrom, proxyEnvForTarget, proxyTunnelError, stripUserinfo, USER_AGENT } = require('./index.js');
 
 const TOKEN = 'knt_dt_TESTtokenTESTtokenTESTtokenTESTtokenTESTtok';
 const REQUESTED_AT = '2026-12-15T10:00:00.000Z';
@@ -585,7 +585,7 @@ test('entry point exits after a request timeout through a silent proxy', { timeo
 
 // A proxy that refuses every CONNECT with `status` and keeps the connection
 // open, as Squid does after a 407.
-async function refusingProxy(status) {
+async function refusingProxy(status, reason = 'Refused') {
   const sockets = new Set();
   let connects = 0;
   const server = net.createServer((socket) => {
@@ -597,7 +597,7 @@ async function refusingProxy(status) {
       if (!head.includes('\r\n\r\n')) return;
       if (head.startsWith('CONNECT ')) connects++;
       head = '';
-      socket.write(`HTTP/1.1 ${status} Refused\r\nContent-Length: 0\r\n\r\n`);
+      socket.write(`HTTP/1.1 ${status} ${reason}\r\nContent-Length: 0\r\n\r\n`);
     });
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -665,13 +665,70 @@ test('proxy without a scheme is taken as http:// (as curl does)', async (t) => {
   assert.equal(p.seen.length, 1);
 });
 
+test('proxy scheme in upper case (HTTP://) still goes through the proxy', async (t) => {
+  const p = await mockProxy();
+  t.after(p.close);
+  const res = await httpRequest('GET', 'http://kontrolka.example.invalid/x', {
+    timeoutMs: 5000,
+    proxyEnv: { HTTP_PROXY: p.url.replace('http://', 'HTTP://') },
+  });
+  assert.deepEqual(JSON.parse(res.text), { via: 'proxy' });
+  assert.equal(p.seen.length, 1);
+});
+
+test('stripUserinfo hides the whole userinfo: "@" in the user name, space in the password', () => {
+  for (const [input, expected] of [
+    ['via http://alice@corp.example:mysecret@proxy:3128: HTTP/1.1 407', 'via http://***@proxy:3128: HTTP/1.1 407'],
+    ['via http://alice:my secret@proxy:3128/: HTTP/1.1 407', 'via http://***@proxy:3128/: HTTP/1.1 407'],
+    ['via http://alice:p@ss@proxy:3128/', 'via http://***@proxy:3128/'],
+    ['via http://proxy:3128/: HTTP/1.1 407', 'via http://proxy:3128/: HTTP/1.1 407'],
+  ]) {
+    assert.equal(stripUserinfo(input), expected);
+  }
+});
+
+test('proxy tunnel error: rebuilt from the status code, no proxy URL and no reason phrase', () => {
+  // The message as some Node 24 releases build it: the raw HTTPS_PROXY value.
+  const nodeErr = Object.assign(
+    new Error('Failed to establish tunnel to kontrolka.app:443 via http://alice@corp.example:my secret@proxy:3128: HTTP/1.1 407 topsecret-reason'),
+    { code: 'ERR_PROXY_TUNNEL', statusCode: 407 },
+  );
+  const safe = proxyTunnelError(nodeErr);
+  assert.match(safe.message, /proxy refused the CONNECT \(HTTP 407\)/);
+  assert.equal(safe.statusCode, 407);
+  for (const secret of ['alice', 'my secret', 'secret', 'corp.example', 'topsecret-reason', 'proxy:3128']) {
+    assert.ok(!safe.message.includes(secret), safe.message);
+  }
+  // Without code/statusCode (other Node versions) the status comes from the text.
+  assert.match(proxyTunnelError(new Error('Failed to establish tunnel to x via y: HTTP/1.1 403 nope')).message, /\(HTTP 403\)/);
+  const other = new Error('connect ECONNREFUSED 127.0.0.1:1');
+  assert.equal(proxyTunnelError(other), other);
+});
+
+test('proxy refuses CONNECT with credentials in HTTPS_PROXY: no credentials or reason phrase in log or summary', { timeout: 10_000 }, async (t) => {
+  const p = await refusingProxy(407, 'Proxy Authentication Required topsecret-reason');
+  t.after(p.close);
+  const port = new URL(p.url).port;
+  for (const proxy of [`http://alice@corp.example:mysecret@127.0.0.1:${port}`, `http://alice:my%20secret@127.0.0.1:${port}`, `http://alice:my secret@127.0.0.1:${port}`]) {
+    const r = await runAction({ url: 'https://kontrolka.example.invalid' }, {}, { extraEnv: { HTTPS_PROXY: proxy } });
+    assert.equal(r.code, 1);
+    assert.match(errorLine(r.log), /Deploy request failed \(the proxy refused the CONNECT \(HTTP 407\)/);
+    for (const text of [r.log, r.summary]) {
+      for (const secret of ['mysecret', 'my%20secret', 'alice', 'corp.example', 'topsecret-reason']) {
+        assert.ok(!text.includes(secret), `${secret} in ${text}`);
+      }
+    }
+  }
+});
+
 test('proxy env for a target: the variable Node would use, scheme checked, value not shown', () => {
   // Lower case wins, as in Node; the other protocol's variable is ignored.
   assert.deepEqual(
     proxyEnvForTarget('https:', { HTTPS_PROXY: 'http://a:1', https_proxy: 'b:2', HTTP_PROXY: 'socks5://c:3', NO_PROXY: '.x' }),
     { HTTPS_PROXY: 'http://b:2', NO_PROXY: '.x' },
   );
-  assert.deepEqual(proxyEnvForTarget('http:', { HTTP_PROXY: 'HTTPS://a:1' }), { HTTP_PROXY: 'HTTPS://a:1' });
+  // The scheme is lower-cased: Node would go direct for "HTTPS://".
+  assert.deepEqual(proxyEnvForTarget('http:', { HTTP_PROXY: 'HTTPS://a:1' }), { HTTP_PROXY: 'https://a:1' });
   assert.deepEqual(proxyEnvForTarget('https:', { NO_PROXY: '*' }), { NO_PROXY: '*' });
   for (const value of ['socks5://alice:mysecret@p:1080', 'ftp://alice:mysecret@p:21']) {
     assert.throws(() => proxyEnvForTarget('https:', { HTTPS_PROXY: value }), (err) => {
